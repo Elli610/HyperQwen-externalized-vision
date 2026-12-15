@@ -1,0 +1,30 @@
+# llama-swap on ai-station (qwen4/hosts/ai-station/README.md): Qwen4-35B-A3B on the RTX 3090, its vision tower on
+# the RTX 3060. 4 requests at once, up to 576k tokens each (4 coding agents at ~500k and 6 sub-agents at ~260k
+# measured), a 40 GiB host pool for their attention K/V (3.8M tokens), 12 chats kept in host memory, the n-gram
+# table read from the disk, fp8 indexer, 2048-token prefill chunks. Usage (with cached tokens) and per-request
+# timings are in every response, so the Activity page shows token counts, cache hits and speeds.
+# Paths assume the fork is cloned to /home/elli/HyperQwen-externalized-vision; the image is built from it.
+healthCheckTimeout: 900
+
+models:
+  "Qwen4 35B-A3B 576K (RTX 3090, MTP)":
+    cmd: docker compose -f /home/elli/HyperQwen-externalized-vision/qwen4/docker-compose.yml up
+    cmdStop: docker compose -f /home/elli/HyperQwen-externalized-vision/qwen4/docker-compose.yml down
+    env:
+      - "MODE=mtp"
+      - "SEQS=4"
+      - "MML=589824"
+      - "HOST_KV=40"
+      - "HOST_CHATS=12"
+      - "LOW_RAM=1"
+      - "MODEL=/models/Qwen4-35B-A3B-HyperQwen-vision"
+      - "VISION=1"
+      - "VISION_IMAGES=4"
+      - "GPU_COUNT=all"
+      - "CUDA_DEVICE_ORDER=PCI_BUS_ID"
+      - "HQ_VISION_DEVICE=cuda:1"
+      - "SERVE_ARGS=--attention-config.indexer_kv_dtype=fp8 --enable-prompt-tokens-details --max-num-batched-tokens 2048 --enable-force-include-usage --enable-per-request-metrics"
+    proxy: http://127.0.0.1:8000
+    checkEndpoint: /health
+    # the name vLLM serves (serve.sh --served-model-name); requests arrive with the name above
+    useModelName: "qwen4"
