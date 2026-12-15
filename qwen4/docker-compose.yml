@@ -21,13 +21,16 @@
 #
 # GPU_COUNT=1 hands the container the first card the runtime lists, as its device 0. To pick another, put
 # GPU_COUNT=all and CUDA_VISIBLE_DEVICES=<index> into qwen4/.env. The shell's CUDA_VISIBLE_DEVICES is not passed
-# on: it numbers the host's cards, and the container that sees one card has only a device 0.
+# on: it numbers the host's cards, and the container that sees one card has only a device 0. HQ_VISION_DEVICE=cuda:1
+# with VISION=1 runs the vision tower on a second card (docs/serving.md, Images): put GPU_COUNT=all and
+# CUDA_DEVICE_ORDER=PCI_BUS_ID into qwen4/.env with it, so that device 0 stays the card the model runs on.
 services:
   qwen4:
-    # Built by .github/workflows/docker-image.yml on every push to main. Where the tag cannot be pulled, `up`
-    # builds the same image from qwen4/Dockerfile under this name (`up --build` always does). That is what
-    # Compose does for a service with `image` and `build` and no `pull_policy`, so none is set here.
-    image: ghcr.io/syv-ai/hyperqwen-qwen4:latest
+    # This fork's series (patches/vision-device.patch) is in no published image: `up` builds the image from
+    # qwen4/Dockerfile and this checkout, under a local name, and never pulls it. Layers that did not change come
+    # from the build cache, so a start after `git pull` rebuilds only what the pull changed.
+    image: hyperqwen-qwen4-externalized-vision:local
+    pull_policy: build
     build:
       context: ..
       dockerfile: qwen4/Dockerfile
@@ -52,6 +55,8 @@ services:
       - VISION
       - VISION_IMAGES
       - VISION_MAX_PIXELS
+      - HQ_VISION_DEVICE
+      - CUDA_DEVICE_ORDER
       - TOOLS
       - TOOL_PARSER
       - TOOL_STRICT
