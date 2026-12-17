@@ -5,4 +5,6 @@
 !qwen4
 !qwen3.8/xgrammar
 qwen4/.env
+# host setups run on the host, not in the image: changing them does not rebuild it
+qwen4/hosts
 **/__pycache__

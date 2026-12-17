@@ -132,6 +132,33 @@ except with `HOST_KV`, whose 4096-token chunks have the encoder profiled at two 
 that 3090 Ti (#524), with `VISION_MAX_PIXELS=2182400 K=4 HQ_LM_SCREEN=1 SEQS=8 MML=122880 KVM=1700000000` and int4
 experts, it read 22 A4 pages (46k tokens) in 11 s and 40 (84k tokens) in 20 s, peak 23,206 of 24,564 MiB.
 
+### The tower on a second card
+
+`HQ_VISION_DEVICE=cuda:1` (with `VISION=1`) runs the vision tower on another card (`patches/vision-device.patch`):
+once its weights are loaded it is moved there, an image's pixels go to that card, and its embeddings come back to
+the language model's. The model's card keeps its text-only memory (19.51 GiB of weights instead of 20.33), which at
+long contexts is the difference between fitting and not: with the tower on a 3090 serving 4 agents at 500k and 6 at
+260k (`HOST_KV=40 HOST_CHATS=12 SEQS=4 MML=589824 LOW_RAM=1`, fp8 indexer), 2048-token prefill chunks ran the card
+out of memory ~300k tokens into the first prompt, whatever `MML` was (576k, 500k and 450k), and 1024-token chunks
+were needed. With compose the container needs both cards, and device 0 must stay the model's card: put
+`GPU_COUNT=all`, `CUDA_DEVICE_ORDER=PCI_BUS_ID` and `HQ_VISION_DEVICE=cuda:1` into `qwen4/.env`. Without
+`HQ_VISION_DEVICE` nothing changes.
+
+On a 3090 (model) and a 3060 (tower), PCIe 4.0 x8 each, 2048-token chunks, the same 10 agents and six cached turns
+each (2,500 new tokens a turn), a 1920x1080 terminal screenshot (2,104 prompt tokens) every third turn or none:
+
+| tower | screenshots in the load | decode per agent, median / p10 / slowest | first token, median | cards |
+|---|---|---|---|---|
+| none (text only) | none | 104 / 79 / 58 tok/s | 19.5 s | 3090 87% busy |
+| 3090, 1024-token chunks | every third turn | 92 / 69 / 55 tok/s on the turns without one | 23.9 s | 3090 91% busy |
+| 3060 | none | 95 / 83 / 63 tok/s | 20.0 s | 3090 89% busy, 3060 1.5 GiB |
+| 3060 | every third turn | 78 / 65 / 48 tok/s on the turns without one | 25.0 s | 3090 78% busy, 3060 13% busy |
+
+All 60 turns of each run were answered and every screenshot read (its error code and line). A screenshot alone takes
+1.26 s with the tower on the 3060 (0.82 s on the 3090). The engine waits for the tower within its step, so while an
+image is encoded on the 3060 (~1.3 s) the other requests wait too: with a screenshot in every third turn of ten
+agents that is most of the slowdown in the last row; with no image the 3090 runs as without the tower.
+
 ## The recipe
 
     MODE=conc MODEL=<checkpoint> bash qwen4/serve.sh     # throughput: 96 short requests at a time, KV 2.6 GB

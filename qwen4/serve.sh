@@ -16,9 +16,10 @@
 # then 2 in mtp), LOOKUP (16: the tokens of its own text a request has to repeat before its steps draft that text;
 # 0: off), KCOPY (the most draft tokens of such a step: 63 while the KV cache has room for SEQS requests' states
 # at that size, else K; K or less: never more than K), KV (fp8; nvfp4), KVM (KV cache bytes), SEQS, MML (max model
-# len), VENV (activate it), DRAFT (dflash: the drafter's directory), VISION (0; 1: images, with VISION_MAX_PIXELS and
-# VISION_IMAGES), TOOLS (1: tool calling; TOOL_PARSER, qwen4; TOOL_STRICT, parameter where the venv's xgrammar passes
-# qwen3.8/xgrammar/check.py, else vLLM's own), WARMUP (1: compile the first-use kernels right after boot),
+# len), VENV (activate it), DRAFT (dflash: the drafter's directory), VISION (0; 1: images, with VISION_MAX_PIXELS,
+# VISION_IMAGES, and HQ_VISION_DEVICE: the tower on another card, e.g. cuda:1, docs/serving.md), TOOLS (1: tool
+# calling; TOOL_PARSER, qwen4; TOOL_STRICT, parameter where the venv's xgrammar passes qwen3.8/xgrammar/check.py,
+# else vLLM's own), WARMUP (1: compile the first-use kernels right after boot),
 # MOE_BACKEND (marlin), HQ_MOE_SHARE (17:0.9; 0: no expert sharing between the requests of a step), HOST_KV (GiB of
 # host memory for the attention K/V of long contexts: 11 holds the model's 1M tokens, docs/long-contexts.md),
 # HOST_CHATS (with HOST_KV: how many chats that left the card stay ready in host memory, and prefix caching on),

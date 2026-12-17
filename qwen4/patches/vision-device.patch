@@ -1,0 +1,98 @@
+The vision tower on its own card. With HQ_VISION_DEVICE (e.g. cuda:1) and VISION=1, the tower is
+moved to that device once its weights are loaded and wrapped: an image's pixels go there, the tower
+runs there, and its embeddings (with the deepstack levels) come back to the language model's card.
+The wrapper reports the language model's device, so the deepstack buffers that are sized from
+self.visual.device stay with the language model. On a 3090 + 3060 host the 3090 then carries the
+text-only footprint (19.51 GiB of weights instead of 20.33) and keeps 2048-token prefill chunks at
+long contexts, which with the tower on the 3090 ran it out of memory ~300k tokens into a prompt.
+
+vLLM's Qwen-VL kernel warm-up finds the tower among the model's modules and launches its Triton
+kernels from the language model's device; a tower on another card of the same type is skipped there
+(it compared device types only), as its profiling pass at boot runs those kernels on its own card.
+
+Without HQ_VISION_DEVICE nothing changes. The container needs both cards: GPU_COUNT=all, and
+CUDA_DEVICE_ORDER=PCI_BUS_ID so that device 0 stays the card the language model runs on.
+
+Kind: feature
+What: HQ_VISION_DEVICE runs the vision tower on a second card, so the language model's card keeps its text-only memory
+diff --git a/model_executor/warmup/qwen_vl_triton_warmup.py b/model_executor/warmup/qwen_vl_triton_warmup.py
+--- a/model_executor/warmup/qwen_vl_triton_warmup.py
++++ b/model_executor/warmup/qwen_vl_triton_warmup.py
+@@ -27,7 +27,11 @@
+         # CPU offloading keeps tower weights off the accelerator until the
+         # module forward hook copies them back, so warming here would launch
+         # Triton on host pointers.
+-        if visual.pos_embed.weight.device.type != device.type:
++        # HyperQwen (HQ_VISION_DEVICE): a tower on another GPU is not warmed from here
++        on = visual.pos_embed.weight.device
++        if on.type != device.type or (
++            device.index is not None and on.index != device.index
++        ):
+             continue
+         attention = visual.blocks[0].attn
+         num_heads = int(attention.num_attention_heads_per_partition)
+diff --git a/models/qwen4_exp/nvidia/model.py b/models/qwen4_exp/nvidia/model.py
+--- a/models/qwen4_exp/nvidia/model.py
++++ b/models/qwen4_exp/nvidia/model.py
+@@ -5,6 +5,8 @@
+ from collections.abc import Iterable
+ from itertools import islice
+ 
++import os
++
+ import torch
+ from torch import nn
+ from transformers import Qwen4ExpConfig, Qwen4ExpTextConfig
+@@ -1290,6 +1292,11 @@
+         self.set_moe_parameters(self.language_model.model.layers)
+ 
+     def process_weights_after_loading(self) -> None:
++        vision_device = os.environ.get("HQ_VISION_DEVICE")
++        if vision_device and not self.language_model_only:
++            home = next(self.language_model.parameters()).device
++            self.visual = _HQTowerOnDevice(self.visual, torch.device(vision_device), home)
++            torch.cuda.empty_cache()
+         if self.use_deepstack and self.deepstack_input_embeds[0].is_meta:
+             self.deepstack_input_embeds = [
+                 torch.zeros_like(embed, device=self.visual.device)
+@@ -1414,6 +1421,40 @@
+         return Qwen4ExpForCausalLM.get_mamba_specs_from_config(vllm_config)
+ 
+ 
++class _HQTowerOnDevice(nn.Module):
++    """The vision tower on its own GPU (HQ_VISION_DEVICE): inputs go there, embeddings come back.
++
++    `device` reports the language model's GPU, where the embeddings land, so that buffers sized
++    from it stay with the language model."""
++
++    def __init__(self, tower: nn.Module, device: torch.device, home: torch.device) -> None:
++        super().__init__()
++        self.tower = tower.to(device)
++        self.home = home
++
++    @property
++    def dtype(self) -> torch.dtype:
++        return self.tower.dtype
++
++    @property
++    def device(self) -> torch.device:
++        return self.home
++
++    def __getattr__(self, name: str):
++        try:
++            return super().__getattr__(name)
++        except AttributeError:
++            return getattr(self._modules["tower"], name)
++
++    def forward(self, x: torch.Tensor, grid_thw, **kwargs) -> torch.Tensor:
++        device = self.tower.device
++        if isinstance(grid_thw, torch.Tensor):
++            grid_thw = grid_thw.to(device)
++        with torch.cuda.device(device):
++            out = self.tower(x.to(device, non_blocking=True), grid_thw=grid_thw, **kwargs)
++        return out.to(self.home)
++
++
+ __all__ = [
+     "Qwen4ExpDecoderLayer",
+     "Qwen4ExpForCausalLM",
