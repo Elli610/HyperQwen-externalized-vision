@@ -32,7 +32,8 @@ sudo cp -a /etc/wireguard ./wireguard-backup
 ```
 
 Optional, to skip 44 GB of downloads: copy the `models/` directory of the old checkout (the checkpoint and its
-`-vision` copy; `cp -a` keeps the `-vision` directory's hard links) to the new disk.
+`-vision` copy) to the new disk with `sudo cp -a`. The container wrote some of its files as root, the vision tower
+readable by root only, and `-a` keeps the `-vision` directory's hard links when both directories go in one copy.
 
 ## 1. Driver
 
@@ -75,8 +76,8 @@ docker compose build
 The build installs the vLLM wheel, applies the series with `patches/vision-device.patch` and runs the track's CPU
 tests (a 17 GB image). Compose never pulls this image: `qwen4/docker-compose.yml` names it
 `hyperqwen-qwen4-externalized-vision:local` with `pull_policy: build`, so every `up` builds it from the checkout,
-from the cache when nothing changed. Build it here, before llama-swap starts it: llama-swap waits 900 s for the
-server and a first build takes longer.
+from the cache when nothing changed (2 s). Build it here, before llama-swap starts it: llama-swap waits 900 s for
+the server and the first build took 19 minutes here.
 
 ## 4. The checkpoint and the vision tower
 
@@ -87,7 +88,9 @@ docker compose run --rm qwen4 venv/bin/python qwen4/scripts/add_vision.py /model
 ```
 
 `add_vision.py` fetches the 0.9 GB bf16 tower, checks its sha256 and writes `models/Qwen4-35B-A3B-HyperQwen-vision`
-(the other files hard-linked), which `llama-swap.yaml` serves.
+(the other files hard-linked), which `llama-swap.yaml` serves; about 20 s. With the models copied in step 0,
+`prepare` finds the checkpoint and returns at once, and `add_vision.py` is not needed: it stops on the `-vision`
+directory that exists.
 
 ## 5. The 3090 at 300 W
 
@@ -117,7 +120,7 @@ sudo systemctl daemon-reload && sudo systemctl enable --now llama-swap
 ```
 
 The paths in `llama-swap.yaml` and the user in `llama-swap.service` assume the user `elli` and the clone in
-`~/HyperQwen-externalized-vision`. The model loads on the first request (about 2.5 minutes) and stays loaded.
+`~/HyperQwen-externalized-vision`. The model loads on the first request (about 3 minutes) and stays loaded.
 
 What llama-swap shows: its Activity page and `/api/metrics/activity` have each request's input, output and cached
 tokens, prompt speed and tokens/s (the server puts usage and per-request timings in every response, streamed or
@@ -138,8 +141,10 @@ fails. `nvidia-smi` then shows the 3090 at about 23 GB and the 3060 at about 1.5
 
 On the machine that runs opencode: `opencode/AGENTS.md` to `~/.config/opencode/AGENTS.md` (every session then
 checks its work: build, tests, type-check, format, lint), and the provider in `opencode/opencode.json` into
-`~/.config/opencode/opencode.json`. Its `baseURL` is the host on the LAN; over the WireGuard tunnel it is
-`http://10.255.255.1:8082/v1`. `limit.context` is the server's request limit (589,824 tokens).
+`~/.config/opencode/opencode.json` (opencode's `providers` format; older releases name it `provider`, with `npm`
+and `options`). Its `baseURL` is the host on the LAN; over the WireGuard tunnel it is
+`http://10.255.255.1:8082/v1`. `limit.context` is the server's request limit (589,824 tokens). The `nothink` variant
+(`ai-station/Qwen4 35B-A3B 576K (RTX 3090, MTP)#nothink`) answers without thinking, for compaction or titles.
 
 ## 9. open-webui (optional)
 

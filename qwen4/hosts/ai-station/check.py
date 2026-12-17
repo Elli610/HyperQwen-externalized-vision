@@ -8,7 +8,7 @@
 5. llama-swap's Activity data has the cached tokens and speeds, and vLLM's Prometheus metrics are reachable
    through /upstream.
 
-The first request loads the model (about 2.5 minutes). Prints one line per check, exits 1 if one fails.
+The first request loads the model (about 3 minutes). Prints one line per check, exits 1 if one fails.
 
     python3 check.py [--base http://127.0.0.1:8082]
 """
