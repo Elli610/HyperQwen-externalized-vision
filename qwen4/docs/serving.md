@@ -150,7 +150,7 @@ each (2,500 new tokens a turn), a 1920x1080 terminal screenshot (2,104 prompt to
 | tower | screenshots in the load | decode per agent, median / p10 / slowest | first token, median | cards |
 |---|---|---|---|---|
 | none (text only) | none | 104 / 79 / 58 tok/s | 19.5 s | 3090 87% busy |
-| 3090, 1024-token chunks | every third turn | 92 / 69 / 55 tok/s on the turns without one | 23.9 s | 3090 91% busy |
+| 3090, 1024-token chunks | every third turn | 92 / 68 / 55 tok/s on the turns without one | 23.9 s | 3090 91% busy |
 | 3060 | none | 95 / 83 / 63 tok/s | 20.0 s | 3090 89% busy, 3060 1.5 GiB |
 | 3060 | every third turn | 78 / 65 / 48 tok/s on the turns without one | 25.0 s | 3090 78% busy, 3060 13% busy |
 
