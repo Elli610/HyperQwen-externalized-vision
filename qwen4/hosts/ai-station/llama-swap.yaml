@@ -7,7 +7,7 @@
 healthCheckTimeout: 900
 
 models:
-  "Qwen4 35B-A3B 576K (RTX 3090, MTP)":
+  "Qwen4 35B-A3B 576K (Vision, MTP)":
     cmd: docker compose -f /home/elli/HyperQwen-externalized-vision/qwen4/docker-compose.yml up
     cmdStop: docker compose -f /home/elli/HyperQwen-externalized-vision/qwen4/docker-compose.yml down
     env:

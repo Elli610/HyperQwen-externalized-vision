@@ -7,7 +7,7 @@ server. Everything it runs is in this folder or in this fork's `qwen4/`.
 |---|---|
 | Host | Ryzen 9 9950X, 64 GB DDR5, RTX 3090 24 GB (the model) + RTX 3060 12 GB (the vision tower), Ubuntu 24.04 |
 | Server | this fork's `qwen4` image (HyperQwen's series + `patches/vision-device.patch`), built from the checkout |
-| Front | llama-swap v249 on port 8082, model `Qwen4 35B-A3B 576K (RTX 3090, MTP)` |
+| Front | llama-swap v249 on port 8082, model `Qwen4 35B-A3B 576K (Vision, MTP)` |
 | Load it carries | 4 agents at 500k tokens + 6 sub-agents at 260k at once, every turn above 50 tok/s per agent (~100 median), first token ~20 s on a cached 500k context; screenshots read on the 3060 in ~1.3 s |
 
 Measured with the settings in `llama-swap.yaml`: [docs/serving.md](../../docs/serving.md#the-tower-on-a-second-card)
@@ -125,7 +125,7 @@ The paths in `llama-swap.yaml` and the user in `llama-swap.service` assume the u
 What llama-swap shows: its Activity page and `/api/metrics/activity` have each request's input, output and cached
 tokens, prompt speed and tokens/s (the server puts usage and per-request timings in every response, streamed or
 not); vLLM's Prometheus metrics are at
-`http://<host>:8082/upstream/Qwen4%2035B-A3B%20576K%20(RTX%203090,%20MTP)/metrics`.
+`http://<host>:8082/upstream/Qwen4%2035B-A3B%20576K%20(Vision,%20MTP)/metrics`.
 
 ## 7. Check
 
@@ -144,7 +144,7 @@ checks its work: build, tests, type-check, format, lint), and the provider in `o
 `~/.config/opencode/opencode.json` (opencode's `providers` format; older releases name it `provider`, with `npm`
 and `options`). Its `baseURL` is the host on the LAN; over the WireGuard tunnel it is
 `http://10.255.255.1:8082/v1`. `limit.context` is the server's request limit (589,824 tokens). The `nothink` variant
-(`ai-station/Qwen4 35B-A3B 576K (RTX 3090, MTP)#nothink`) answers without thinking, for compaction or titles.
+(`ai-station/Qwen4 35B-A3B 576K (Vision, MTP)#nothink`) answers without thinking, for compaction or titles.
 
 ## 9. open-webui (optional)
 
