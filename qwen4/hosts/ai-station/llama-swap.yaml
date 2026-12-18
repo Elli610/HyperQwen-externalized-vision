@@ -4,7 +4,19 @@
 # table read from the disk, fp8 indexer, 2048-token prefill chunks. Usage (with cached tokens) and per-request
 # timings are in every response, so the Activity page shows token counts, cache hits and speeds.
 # Paths assume the fork is cloned to /home/elli/HyperQwen-externalized-vision; the image is built from it.
+# Beside the tower on the 3060: an embedding model and a reranker (retrieval/, llama.cpp's llama-server), each in its
+# own container, reachable from llama-swap only. One persistent group keeps all three loaded together.
 healthCheckTimeout: 900
+
+macros:
+  # the RTX 3060 (index 1 in PCI bus order), no network but the port llama-swap reaches, a read-only container
+  # without privileges, the models read-only, llama-server without its chat app and its experimental tools
+  "retrieval-docker": >-
+    docker run --rm --init --gpus all -e CUDA_DEVICE_ORDER=PCI_BUS_ID -e CUDA_VISIBLE_DEVICES=1
+    --user 65534:65534 --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges
+    -p 127.0.0.1:${PORT}:8080 -v /home/elli/HyperQwen-externalized-vision/models:/models:ro
+  "retrieval-server": >-
+    llama-cpp-retrieval:local --host 0.0.0.0 --port 8080 --no-ui -ngl 99 -c 4096 -np 4 -b 1024 -ub 1024
 
 models:
   "Qwen4 35B-A3B 576K (RTX 3090, MTP)":
@@ -28,3 +40,33 @@ models:
     checkEndpoint: /health
     # the name vLLM serves (serve.sh --served-model-name); requests arrive with the name above
     useModelName: "qwen4"
+
+  # 4 slots of 1024 tokens (-c 4096 -np 4); an input has to fit one batch (-ub 1024), so up to 1024 tokens each
+  "qwen3-embedding-4b":
+    cmd: >-
+      ${retrieval-docker} --name qwen3-embedding-4b ${retrieval-server}
+      -m /models/Qwen3-Embedding-4B-GGUF/Qwen3-Embedding-4B-Q6_K.gguf --embedding --pooling last
+    cmdStop: docker stop qwen3-embedding-4b
+    proxy: http://127.0.0.1:${PORT}
+
+  "qwen3-reranker-4b":
+    cmd: >-
+      ${retrieval-docker} --name qwen3-reranker-4b ${retrieval-server}
+      -m /models/Qwen3-Reranker-4B-GGUF/Qwen3-Reranker-4B-Q6_K.gguf --rerank
+    cmdStop: docker stop qwen3-reranker-4b
+    proxy: http://127.0.0.1:${PORT}
+
+routing:
+  router:
+    use: group
+    settings:
+      groups:
+        # all three run together, and nothing else unloads them
+        "ai-station":
+          swap: false
+          exclusive: false
+          persistent: true
+          members:
+            - "Qwen4 35B-A3B 576K (RTX 3090, MTP)"
+            - "qwen3-embedding-4b"
+            - "qwen3-reranker-4b"
