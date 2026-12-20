@@ -7,6 +7,8 @@
 4. check-screenshot.png (a terminal with an error, code E4898 at line 626) is read: the vision tower works.
 5. llama-swap's Activity data has the cached tokens and speeds, and vLLM's Prometheus metrics are reachable
    through /upstream.
+6. The retrieval models on the 3060 (retrieval/): one embedding of 2560 numbers, and rerank scores between 0 and
+   1 that put the relevant document first.
 
 The first request loads the model (about 3 minutes). Prints one line per check, exits 1 if one fails.
 
@@ -36,6 +38,12 @@ def report(name: str, ok: bool, detail: str) -> None:
 def get(url: str) -> bytes:
     with urllib.request.urlopen(url, timeout=60) as r:
         return r.read()
+
+
+def post(url: str, body: dict) -> dict:
+    req = urllib.request.Request(url, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=300) as r:
+        return json.load(r)
 
 
 def chat(base: str, messages: list, max_tokens: int = 40) -> tuple[str, dict, dict]:
@@ -117,6 +125,17 @@ def main() -> None:
     prom = get(f"{base}/upstream/{urllib.parse.quote(MODEL)}/metrics").decode()
     hits = [ln for ln in prom.splitlines() if ln.startswith("vllm:prefix_cache_hits_total")]
     report("vLLM /metrics via llama-swap", bool(hits), hits[0] if hits else "not found")
+
+    vectors = post(f"{base}/v1/embeddings", {"model": "qwen3-embedding-4b", "input": "test"})["data"]
+    report("embedding", len(vectors) == 1 and len(vectors[0]["embedding"]) == 2560, f"{len(vectors)} vector(s)")
+    documents = ["Claire s'occupe des contrats", "pilot three months"]
+    ranked = post(
+        f"{base}/v1/rerank",
+        {"model": "qwen3-reranker-4b", "query": "qui gère les contrats", "documents": documents},
+    )["results"]
+    scores = {r["index"]: r["relevance_score"] for r in ranked}
+    ordered = len(scores) == 2 and all(0 <= s <= 1 for s in scores.values()) and scores[0] > scores[1]
+    report("rerank", ordered, ", ".join(f"{documents[i]!r}: {s:.4f}" for i, s in sorted(scores.items())))
 
     sys.exit(1 if FAILED else 0)
 
