@@ -11,7 +11,8 @@ server. Everything it runs is in this folder or in this fork's `qwen4/`.
 | Load it carries | 4 agents at 500k tokens + 6 sub-agents at 260k at once, every turn above 50 tok/s per agent (~100 median), first token ~20 s on a cached 500k context; screenshots read on the 3060 in ~1.3 s |
 
 Measured with the settings in `llama-swap.yaml`: [docs/serving.md](../../docs/serving.md#the-tower-on-a-second-card)
-(the tower on a second card) and [docs/long-contexts.md](../../docs/long-contexts.md).
+(the tower on a second card) and [docs/long-contexts.md](../../docs/long-contexts.md), with a 40 GiB pool
+(`HOST_KV=40`) and the 3090 at 300 W; the file now gives the pool 44 GiB and the card 270 W.
 
 | file | goes to |
 |---|---|
@@ -127,7 +128,7 @@ Requests go to `/v1/embeddings` (model `qwen3-embedding-4b`) and `/v1/rerank` (m
 `Content-Type: application/json`: llama-swap reads the model from a body of another type as a form, and finds
 none (curl's `-d` sends one unless `-H 'Content-Type: application/json'` is given).
 
-## 5. The 3090 at 300 W
+## 5. The 3090 at 270 W
 
 ```bash
 cd ~/HyperQwen-externalized-vision/qwen4/hosts/ai-station
@@ -137,7 +138,8 @@ sudo systemctl daemon-reload && sudo systemctl enable --now nvidia-power-limit
 nvidia-smi --query-gpu=index,name,power.limit --format=csv
 ```
 
-300 W costs nothing measurable against 350 W; 250 W costs 10-20% once the card is saturated.
+270 W is the cap HyperQwen's own figures are measured at ([docs/results.md](../../docs/results.md)). On this host
+300 W cost nothing measurable against 350 W, and 250 W cost 10-20% once the card was saturated.
 
 ## 6. llama-swap
 
