@@ -19,7 +19,7 @@ macros:
     llama-cpp-retrieval:local --host 0.0.0.0 --port 8080 --no-ui -ngl 99 -c 4096 -np 4 -b 1024 -ub 1024
 
 models:
-  "Qwen4 35B-A3B 576K (RTX 3090, MTP)":
+  "Qwen4 35B-A3B 576K (Vision, MTP)":
     cmd: docker compose -f /home/elli/HyperQwen-externalized-vision/qwen4/docker-compose.yml up
     cmdStop: docker compose -f /home/elli/HyperQwen-externalized-vision/qwen4/docker-compose.yml down
     env:
@@ -67,6 +67,6 @@ routing:
           exclusive: false
           persistent: true
           members:
-            - "Qwen4 35B-A3B 576K (RTX 3090, MTP)"
+            - "Qwen4 35B-A3B 576K (Vision, MTP)"
             - "qwen3-embedding-4b"
             - "qwen3-reranker-4b"

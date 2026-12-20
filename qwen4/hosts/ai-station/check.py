@@ -24,7 +24,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-MODEL = "Qwen4 35B-A3B 576K (RTX 3090, MTP)"
+MODEL = "Qwen4 35B-A3B 576K (Vision, MTP)"
 SCREENSHOT = Path(__file__).with_name("check-screenshot.png")
 FAILED: list[str] = []
 
