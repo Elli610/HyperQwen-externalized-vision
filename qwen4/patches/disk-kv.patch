@@ -1,0 +1,578 @@
+A disk tier behind HOST_KV and HOST_CHATS (HQ_DISK_KV_DIR, HQ_DISK_KV_GB; serve.sh: DISK_KV).
+
+With the host tier a chat's context lives in host memory: the attention K/V in
+the HiSparse host pool (HOST_KV), the index and two GDN states a chat in the
+HOST_CHATS pools. A chat that newer ones push out of those pools is read again
+from its first token when it comes back: 31 s for 145,000 tokens on the 3090.
+With HQ_DISK_KV_DIR set, what the pools evict goes to files there first, and a
+lookup that misses reads it back:
+
+- SharedEventQueueBlockPool (the host pool) writes a cached block's rows when
+  it evicts it (_maybe_evict_cached_block) and, on a prefix lookup that misses
+  (get_cached_block), reads the file into a free block and publishes the hash
+  again, so the prefix cache finds the block as if it had never left. A block
+  gets its hash only once its copy from the card is done, so an evicted block
+  is never being written; the device is synchronized once a step before the
+  first read back.
+- DiskBackedCPUOffloadingManager (each HOST_CHATS pool) writes a chunk when
+  the pool evicts it (_free_chunk) and, on a lookup that misses, stores it back
+  through the pool's own _prepare_store / _complete_store. In a GDN group only
+  the deepest state a finished request stored is written: a state for every
+  1,472 tokens would be 32 KB a token, and a chat comes back to its last one.
+- hq_disk_kv: one store a kind (kv, index, gdn) with 88 / 6 / 6% of
+  HQ_DISK_KV_GB, one file a key, room made before a file is written (least
+  recently used first), so the stores never hold more than HQ_DISK_KV_GB. The
+  directory is emptied at start: nothing survives a restart. Counters in
+  HQ_DISK_KV_DIR/stats.json.
+
+On the 3090 (4 GiB pool, 10 chats of 20k to 145k tokens, 897k in all, each
+asked again): all ten came back 87 to 99.9% from cache, their first token
+after 0.14 to 0.62 s instead of 4 to 32 s, 602 blocks (10 GB) read back in
+1.4 s; the same answers as with a 12 GiB pool that held them all.
+
+Kind: feature
+What: HQ_DISK_KV_DIR puts what the HOST_KV and HOST_CHATS pools evict on a disk, capped at HQ_DISK_KV_GB, and reads it back on a lookup that misses
+diff --git a/distributed/kv_transfer/kv_connector/v1/hisparse/worker.py b/distributed/kv_transfer/kv_connector/v1/hisparse/worker.py
+index 3ef54d5..aac4918 100644
+--- a/distributed/kv_transfer/kv_connector/v1/hisparse/worker.py
++++ b/distributed/kv_transfer/kv_connector/v1/hisparse/worker.py
+@@ -24,6 +24,7 @@ from vllm.distributed.parallel_state import (
+ )
+ from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
+ from vllm.v1.core.single_type_kv_cache_manager import HiSparseHotManager
++from vllm.v1.hisparse import hq_disk_kv
+ from vllm.v1.hisparse.backend import get_hisparse_backend
+ from vllm.v1.hisparse.binding import get_kv_sharing_readers
+ from vllm.v1.hisparse.layout import HISPARSE_HOT_SUFFIX
+@@ -399,6 +400,10 @@ class HiSparseConnectorWorker:
+             resident_caches.append(cache.view.cache)
+         self.host_caches = host_caches
+         self.resident_caches = tuple(resident_caches)
++        # HyperQwen (disk-kv): the host pool's rows, for the disk tier
++        hq_disk_kv.register_host_caches(
++            host_caches, self.kernel_block_size, resident_caches[0].device
++        )
+ 
+         for resident_cache, host_cache in zip(resident_caches, host_caches):
+             row_bytes = resident_cache.shape[-1] * resident_cache.element_size()
+@@ -424,6 +429,7 @@ class HiSparseConnectorWorker:
+     ) -> None:
+         self._stage_row_mirror_mapping(num_tokens)
+         self._finish_previous_step()
++        hq_disk_kv.note_worker_step()
+         previous_host_write_event = self.host_write_event
+         self.host_write_event = self.host_write_events[self._next_host_write_event]
+         self._next_host_write_event ^= 1
+diff --git a/v1/hisparse/block_pool.py b/v1/hisparse/block_pool.py
+index cbb620d..91d35cf 100644
+--- a/v1/hisparse/block_pool.py
++++ b/v1/hisparse/block_pool.py
+@@ -3,6 +3,8 @@
+ 
+ from vllm.distributed.kv_events import KVCacheEvent
+ from vllm.v1.core.block_pool import BlockPool
++from vllm.v1.core.kv_cache_utils import BlockHash, KVCacheBlock
++from vllm.v1.hisparse import hq_disk_kv
+ 
+ 
+ class SharedEventQueueBlockPool(BlockPool):
+@@ -10,11 +12,17 @@ class SharedEventQueueBlockPool(BlockPool):
+ 
+     The owner rebinds its queue on every drain, so this reads it through the
+     owner rather than holding a reference.
++
++    HyperQwen (disk-kv): with HQ_DISK_KV_DIR set, an evicted block goes to the
++    disk first and a lookup that misses reads it back (hq_disk_kv).
+     """
+ 
+     def __init__(self, *args, event_owner: BlockPool, **kwargs) -> None:
+         self._event_owner = event_owner
++        self._disk: hq_disk_kv.DiskStore | None = None
+         super().__init__(*args, **kwargs)
++        if self.enable_caching:
++            self._disk = hq_disk_kv.store("kv")
+ 
+     @property
+     def kv_event_queue(self) -> list[KVCacheEvent]:
+@@ -25,3 +33,18 @@ class SharedEventQueueBlockPool(BlockPool):
+         # ``BlockPool.__init__`` seeds an empty queue and ``take_events``
+         # swaps in a fresh one; both belong to the owner, which drains it.
+         assert not events
++
++    def _maybe_evict_cached_block(self, block: KVCacheBlock) -> bool:
++        if self._disk is not None and block.block_hash is not None:
++            hq_disk_kv.save_host_block(self._disk, block)
++        return super()._maybe_evict_cached_block(block)
++
++    def get_cached_block(
++        self, block_hash: BlockHash, kv_cache_group_ids: list[int]
++    ) -> list[KVCacheBlock] | None:
++        blocks = super().get_cached_block(block_hash, kv_cache_group_ids)
++        if blocks is None and self._disk is not None:
++            blocks = hq_disk_kv.restore_host_block(
++                self._disk, self, block_hash, kv_cache_group_ids
++            )
++        return blocks
+diff --git a/v1/hisparse/hq_disk_kv.py b/v1/hisparse/hq_disk_kv.py
+new file mode 100644
+index 0000000..379c30f
+--- /dev/null
++++ b/v1/hisparse/hq_disk_kv.py
+@@ -0,0 +1,309 @@
++# SPDX-License-Identifier: Apache-2.0
++"""HyperQwen (disk-kv): a disk tier behind HOST_KV and HOST_CHATS.
++
++What the host pools evict goes to files under HQ_DISK_KV_DIR, and a lookup
++that misses reads them back, so a chat pushed out of host memory comes back
++from the disk instead of being read again:
++
++- the attention K/V of the HiSparse host pool (SharedEventQueueBlockPool): a
++  block is written when the pool evicts it, and a prefix lookup that misses
++  reads it back into a free block and publishes its hash again;
++- the index and the GDN states of HOST_CHATS (DiskBackedCPUOffloadingManager):
++  a chunk is written when its pool evicts it, a GDN state only if a request
++  ended on it, and a lookup that misses stores it back.
++
++One store a kind ("kv", "index", "gdn"), each a directory of its own that is
++emptied at start, one file a key. Together they hold at most HQ_DISK_KV_GB
++(500 by default): room is made before a file is written, the least recently
++used files first. Nothing survives a restart. Off unless HQ_DISK_KV_DIR is set.
++
++The pools and the workers that own their pinned memory share the engine
++process: the workers register their tensors here, and the pools read and
++write their rows. A host block gets its hash once its copy from the card is
++done, and a chunk is evictable once its store completed, so what is evicted is
++never being written. A block read back from the disk takes a free block, and
++the device is synchronized once a step, before the first such read.
++"""
++
++import json
++import os
++import shutil
++import time
++from collections import OrderedDict
++from typing import TYPE_CHECKING
++
++import numpy as np
++import torch
++
++from vllm.logger import init_logger
++
++if TYPE_CHECKING:
++    from vllm.v1.core.block_pool import BlockPool
++    from vllm.v1.core.kv_cache_utils import BlockHash, KVCacheBlock
++
++logger = init_logger(__name__)
++
++_ALIGN = 4096
++# Shares of HQ_DISK_KV_GB, by what a token takes: the K/V 11.3 KB, the index
++# 0.7 KB; a GDN state is 47 MB.
++_SHARES = {"kv": 0.88, "index": 0.06, "gdn": 0.06}
++
++_host_caches: tuple[torch.Tensor, ...] = ()
++_rows_per_block = 0
++_device: torch.device | None = None
++_group_tensors: dict[int, list[torch.Tensor]] = {}
++_worker_steps = 0
++_synced_step = -1
++_stores: dict[str, "DiskStore"] = {}
++_last_stats = 0.0
++
++
++def register_host_caches(
++    host_caches: tuple[torch.Tensor, ...],
++    rows_per_block: int,
++    device: torch.device,
++) -> None:
++    """The HiSparse host pool: a 2-D tensor of rows a layer, block b at rows
++    b * rows_per_block."""
++    global _host_caches, _rows_per_block, _device
++    _host_caches = tuple(host_caches)
++    _rows_per_block = rows_per_block
++    _device = device
++
++
++def register_group_tensors(position: int, tensors: list[torch.Tensor]) -> None:
++    """A HOST_CHATS pool: a [chunks, bytes] tensor a layer of the group at this
++    position of the spec's groups."""
++    _group_tensors[position] = tensors
++
++
++def note_worker_step() -> None:
++    global _worker_steps
++    _worker_steps += 1
++
++
++def _sync_once_a_step() -> None:
++    global _synced_step
++    if _synced_step != _worker_steps and _device is not None and _device.type == "cuda":
++        torch.cuda.synchronize(_device)
++    _synced_step = _worker_steps
++
++
++def _row_views(
++    tensors: list[torch.Tensor] | tuple[torch.Tensor, ...], start: int, stop: int
++) -> list[memoryview]:
++    return [
++        memoryview(t[start:stop].view(torch.uint8).numpy()).cast("B") for t in tensors
++    ]
++
++
++class DiskStore:
++    """One file a key under root/name; never more than cap_bytes in all."""
++
++    def __init__(self, name: str, root: str, cap_bytes: int) -> None:
++        self.name = name
++        self.root = os.path.join(root, name)
++        self.cap_bytes = cap_bytes
++        shutil.rmtree(self.root, ignore_errors=True)
++        os.makedirs(self.root, exist_ok=True)
++        # key -> (bytes, what the owner keeps with it), least recently used first
++        self.files: OrderedDict[bytes, tuple[int, object]] = OrderedDict()
++        self.used = 0
++        self.stats = {
++            "saved": 0,
++            "restored": 0,
++            "deleted": 0,
++            "failed": 0,
++            "save_s": 0.0,
++            "restore_s": 0.0,
++        }
++        self._direct = hasattr(os, "O_DIRECT")
++
++    def has(self, key: bytes) -> bool:
++        return key in self.files
++
++    def touch(self, key: bytes) -> None:
++        self.files.move_to_end(key)
++
++    def _path(self, key: bytes) -> str:
++        name = key.hex()
++        return os.path.join(self.root, name[:2], name)
++
++    def _open(self, path: str, flags: int, views: list[memoryview]) -> int:
++        aligned = all(
++            np.frombuffer(v, dtype=np.uint8).ctypes.data % _ALIGN == 0
++            and v.nbytes % _ALIGN == 0
++            for v in views
++        )
++        if self._direct and aligned:
++            try:
++                return os.open(path, flags | os.O_DIRECT, 0o600)
++            except OSError:
++                self._direct = False
++        return os.open(path, flags, 0o600)
++
++    def _delete_oldest(self) -> None:
++        old, (old_size, _) = self.files.popitem(last=False)
++        self.used -= old_size
++        self.stats["deleted"] += 1
++        try:
++            os.unlink(self._path(old))
++        except FileNotFoundError:
++            pass
++
++    def save(self, key: bytes, views: list[memoryview], meta: object = None) -> None:
++        if key in self.files:
++            self.files.move_to_end(key)
++            return
++        size = sum(v.nbytes for v in views)
++        if size > self.cap_bytes:
++            return
++        start = time.perf_counter()
++        # Room first: the store never holds more than cap_bytes, this file
++        # included.
++        while self.used + size > self.cap_bytes and self.files:
++            self._delete_oldest()
++        path = self._path(key)
++        try:
++            os.makedirs(os.path.dirname(path), exist_ok=True)
++            flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
++            fd = self._open(path + ".tmp", flags, views)
++            try:
++                written = os.pwritev(fd, views, 0)
++            finally:
++                os.close(fd)
++            if written != size:
++                raise OSError(f"short write, {written} of {size} bytes")
++            os.replace(path + ".tmp", path)
++        except OSError as e:
++            try:
++                os.unlink(path + ".tmp")
++            except OSError:
++                pass
++            self.stats["failed"] += 1
++            logger.warning("[disk-kv] %s: a block not kept (%s)", self.name, e)
++            return
++        self.files[key] = (size, meta)
++        self.used += size
++        self.stats["saved"] += 1
++        self.stats["save_s"] += time.perf_counter() - start
++        _write_stats()
++
++    def load(self, key: bytes, views: list[memoryview]) -> tuple[bool, object]:
++        """Read the key's file into views. (False, None) if it is gone or of
++        another size, and then it is forgotten."""
++        entry = self.files.get(key)
++        if entry is None:
++            return False, None
++        start = time.perf_counter()
++        read = -1
++        if sum(v.nbytes for v in views) == entry[0]:
++            try:
++                fd = self._open(self._path(key), os.O_RDONLY, views)
++                try:
++                    read = os.preadv(fd, views, 0)
++                finally:
++                    os.close(fd)
++            except OSError:
++                read = -1
++        if read != entry[0]:
++            self.stats["failed"] += 1
++            self.used -= self.files.pop(key)[0]
++            return False, None
++        self.files.move_to_end(key)
++        self.stats["restored"] += 1
++        self.stats["restore_s"] += time.perf_counter() - start
++        _write_stats()
++        return True, entry[1]
++
++
++def store(kind: str) -> DiskStore | None:
++    """The store of this kind, made (and emptied) on first use; None when the
++    tier is off."""
++    root = os.environ.get("HQ_DISK_KV_DIR")
++    if not root:
++        return None
++    if kind not in _stores:
++        total = float(os.environ.get("HQ_DISK_KV_GB", "500")) * 1e9
++        disk = DiskStore(kind, root, int(total * _SHARES[kind]))
++        _stores[kind] = disk
++        logger.info(
++            "[disk-kv] %s in %s, up to %.0f GB", kind, disk.root, disk.cap_bytes / 1e9
++        )
++    return _stores[kind]
++
++
++def _write_stats() -> None:
++    """The counters in HQ_DISK_KV_DIR/stats.json, at most once a second."""
++    global _last_stats
++    now = time.monotonic()
++    root = os.environ.get("HQ_DISK_KV_DIR")
++    if not root or now - _last_stats < 1.0:
++        return
++    _last_stats = now
++    stats = {
++        kind: {"files": len(s.files), "bytes": s.used, **s.stats}
++        for kind, s in _stores.items()
++    }
++    tmp = os.path.join(root, "stats.json.tmp")
++    try:
++        with open(tmp, "w") as f:
++            json.dump(stats, f)
++        os.replace(tmp, os.path.join(root, "stats.json"))
++    except OSError:
++        pass
++
++
++# --- the HiSparse host pool (attention K/V) ---
++
++
++def save_host_block(disk: DiskStore, block: "KVCacheBlock") -> None:
++    """Before the pool drops an evicted block's hash: its rows to the disk,
++    unless the disk holds them already."""
++    key = block.block_hash
++    if key is None or not _host_caches:
++        return
++    if disk.has(key):
++        disk.touch(key)
++        return
++    r0 = block.block_id * _rows_per_block
++    views = _row_views(_host_caches, r0, r0 + _rows_per_block)
++    disk.save(key, views, block.block_hash_num_tokens)
++
++
++def restore_host_block(
++    disk: DiskStore,
++    pool: "BlockPool",
++    block_hash: "BlockHash",
++    kv_cache_group_ids: list[int],
++) -> list["KVCacheBlock"] | None:
++    """A missed block from the disk into a free block, its hash published
++    again; None if the disk does not hold it."""
++    from vllm.v1.core.kv_cache_utils import make_block_hash_with_group_id
++
++    if not _host_caches or len(kv_cache_group_ids) != 1:
++        return None
++    key = make_block_hash_with_group_id(block_hash, kv_cache_group_ids[0])
++    if not disk.has(key) or pool.get_num_free_blocks() < 1:
++        return None
++    # The oldest free block; a cached one is saved first (save_host_block).
++    block = pool.get_new_blocks(1)[0]
++    _sync_once_a_step()
++    r0 = block.block_id * _rows_per_block
++    ok, num_tokens = disk.load(key, _row_views(_host_caches, r0, r0 + _rows_per_block))
++    if ok:
++        pool._insert_block_hash(key, block, num_tokens=num_tokens)
++    # Back to the free queue, cached if it was read: the lookup's caller
++    # touches it.
++    pool.free_blocks([block])
++    return [block] if ok else None
++
++
++# --- the HOST_CHATS pools (index and GDN states) ---
++
++
++def group_chunk_views(position: int, chunk_id: int) -> list[memoryview] | None:
++    tensors = _group_tensors.get(position)
++    if not tensors:
++        return None
++    return _row_views(tensors, chunk_id, chunk_id + 1)
+diff --git a/v1/kv_offload/cpu/per_group_spec.py b/v1/kv_offload/cpu/per_group_spec.py
+index 32697ae..c23747f 100644
+--- a/v1/kv_offload/cpu/per_group_spec.py
++++ b/v1/kv_offload/cpu/per_group_spec.py
+@@ -18,6 +18,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
+ )
+ from vllm.logger import init_logger
+ from vllm.utils.torch_utils import PIN_MEMORY
++from vllm.v1.hisparse import hq_disk_kv
+ from vllm.v1.kv_offload.base import (
+     CanonicalKVCacheRef,
+     CanonicalKVCaches,
+@@ -45,7 +46,10 @@ from vllm.v1.kv_offload.cpu.gpu_worker import (
+     CPUOffloadingWorker,
+     SingleDirectionOffloadingHandler,
+ )
+-from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
++from vllm.v1.kv_offload.cpu.manager import (
++    CPUOffloadingManager,
++    _RequestCacheAccess,
++)
+ from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
+ from vllm.v1.metrics.cache_hit_source import CacheHitSource
+ 
+@@ -76,6 +80,77 @@ class _GroupReqContextProxy:
+         self._bucket()[(self._group_idx, type(val))] = val
+ 
+ 
++class DiskBackedCPUOffloadingManager(CPUOffloadingManager):
++    """A group's pool with a disk behind it (HyperQwen disk-kv, hq_disk_kv).
++
++    An evicted chunk is written to the disk before its slot is reused; in a
++    sliding-window (GDN) group only the deepest state a finished request
++    stored, the one a chat comes back to. A lookup that misses stores the
++    chunk back from the disk, through the pool's own store accounting.
++    """
++
++    _MAX_WANTED = 100_000
++
++    def __init__(
++        self,
++        *args: Any,
++        disk: hq_disk_kv.DiskStore,
++        position: int,
++        last_state_only: bool,
++        **kwargs: Any,
++    ):
++        super().__init__(*args, **kwargs)
++        self._disk = disk
++        self._position = position
++        self._last_state_only = last_state_only
++        self._wanted: dict[OffloadKey, None] = {}
++
++    def _free_chunk(self, key: OffloadKey, chunk: Any) -> None:
++        wanted = key in self._wanted
++        if wanted:
++            del self._wanted[key]
++        if chunk.is_ready and (wanted or not self._last_state_only):
++            views = hq_disk_kv.group_chunk_views(self._position, chunk.chunk_id)
++            if views is not None:
++                self._disk.save(key, views)
++        super()._free_chunk(key, chunk)
++
++    @override
++    def lookup(self, key: OffloadKey, req_context: ReqContext) -> LookupResult:
++        result = super().lookup(key, req_context)
++        if result is LookupResult.MISS and self._disk.has(key):
++            if self._restore(key, req_context):
++                return LookupResult.HIT
++        return result
++
++    def _restore(self, key: OffloadKey, req_context: ReqContext) -> bool:
++        out = self._prepare_store([key], req_context)
++        if out is None or key not in out.keys_to_store:
++            return False
++        chunk = self._policy.get(key)
++        views = hq_disk_kv.group_chunk_views(self._position, chunk.chunk_id)
++        ok = views is not None and self._disk.load(key, views)[0]
++        self._complete_store([key], req_context, success=ok)
++        return ok
++
++    @override
++    def on_request_finished(self, req_context: ReqContext) -> None:
++        if self._last_state_only:
++            state = req_context.get_state(_RequestCacheAccess)
++            if state is not None and state.owner is self and state.inserted_keys:
++                positioned = [
++                    (position, key)
++                    for key in state.inserted_keys
++                    if (position := req_context.get_offload_key_position(key))
++                    is not None
++                ]
++                if positioned:
++                    self._wanted[max(positioned)[1]] = None
++                    while len(self._wanted) > self._MAX_WANTED:
++                        del self._wanted[next(iter(self._wanted))]
++        super().on_request_finished(req_context)
++
++
+ class PerGroupCPUOffloadingManager(OffloadingManager):
+     """Routes each OffloadKey to a dedicated CPUOffloadingManager per group."""
+ 
+@@ -302,6 +377,10 @@ class PerGroupCPUOffloadingWorker(CPUOffloadingWorker):
+                     )
+                 )
+             per_group_refs.append(new_refs)
++            # HyperQwen (disk-kv): the group's pool rows, for the disk tier
++            hq_disk_kv.register_group_tensors(
++                g_idx, [cpu_tensors[r.tensor_idx] for r in new_refs]
++            )
+ 
+         logger.info(
+             "PerGroupCPUOffloadingWorker allocated %d non-aliased pinned CPU tensors (%.2f GiB total) in %.2f s; group_num_chunks=%s",
+@@ -450,8 +529,11 @@ class PerGroupCPUOffloadingSpec(OffloadingSpec):
+         if self._manager is None:
+             store_threshold = int(self.extra_config.get("store_threshold", 0))
+             max_tracker_size = int(self.extra_config.get("max_tracker_size", 64_000))
+-            managers_by_gid = {
+-                g.group_id: CPUOffloadingManager(
++            managers_by_gid = {}
++            for position, (g, n_chunks) in enumerate(
++                zip(self.config.groups, self.group_num_chunks)
++            ):
++                kwargs: dict[str, Any] = dict(
+                     num_chunks=n_chunks,
+                     cache_policy=self.eviction_policy,
+                     cache_policy_module_path=self.cache_policy_module_path,
+@@ -460,8 +542,18 @@ class PerGroupCPUOffloadingSpec(OffloadingSpec):
+                     max_tracker_size=max_tracker_size,
+                     info=self.cpu_info,
+                 )
+-                for g, n_chunks in zip(self.config.groups, self.group_num_chunks)
+-            }
++                # HyperQwen (disk-kv): the index and the GDN states on the disk
++                window = g.sliding_window_size_in_chunks
++                disk = hq_disk_kv.store("index" if window is None else "gdn")
++                if disk is None:
++                    managers_by_gid[g.group_id] = CPUOffloadingManager(**kwargs)
++                else:
++                    managers_by_gid[g.group_id] = DiskBackedCPUOffloadingManager(
++                        **kwargs,
++                        disk=disk,
++                        position=position,
++                        last_state_only=window is not None,
++                    )
+             primary_gid = self.config.groups[0].group_id
+             logger.info(
+                 "PerGroupCPUOffloadingManager group_ids=%s (primary=%d)",

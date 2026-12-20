@@ -23,6 +23,7 @@
 # MOE_BACKEND (marlin), HQ_MOE_SHARE (17:0.9; 0: no expert sharing between the requests of a step), HOST_KV (GiB of
 # host memory for the attention K/V of long contexts: 11 holds the model's 1M tokens, docs/long-contexts.md),
 # HOST_CHATS (with HOST_KV: how many chats that left the card stay ready in host memory, and prefix caching on),
+# DISK_KV (with HOST_CHATS: GB of disk for what the host pools let go, in DISK_KV_DIR, /disk-kv; 0: off),
 # HQ_UNIQUE_ITEMS (0; 1: a json_schema with uniqueItems is served, not enforced), LOW_RAM (1: the model's n-gram
 # table is read from the disk, for hosts with less than 42 GiB of free memory; unset: by what the host has free),
 # NO_CJK (0; 1: the model cannot write Chinese, Japanese or Korean); extra arguments go to `vllm serve`.
@@ -78,6 +79,21 @@ HOST_CHATS=$((10#$HOST_CHATS))
 # MODE=conc keeps the GDN state as int8, in a form prefix caching does not carry: vLLM would refuse the start
 [ "$HOST_CHATS" -eq 0 ] || [ "$MODE" != conc ] || {
   echo "HOST_CHATS needs prefix caching, which MODE=conc does not have: MODE=mtp takes it, up to 524,288 tokens a chat (qwen4/docs/long-contexts.md)" >&2; exit 2; }
+# disk-kv: what the HOST_KV pool and the HOST_CHATS pools evict goes to files first, and a chat that comes back is
+# read from them instead of from its first token (145,000 tokens: first token after 0.2 s instead of 31 s). DISK_KV
+# is the GB the files take at most, the least recently used deleted first; DISK_KV_DIR (/disk-kv, where
+# docker-compose.yml mounts DISK_KV_HOST_DIR) is emptied at start, nothing survives a restart. With HOST_CHATS.
+DISK_KV=${DISK_KV:-0}
+case "$DISK_KV" in
+  ''|*[!0-9]*) echo "DISK_KV=$DISK_KV: GB of disk for what the host pools let go (0: off)" >&2; exit 2 ;;
+esac
+DISK_KV=$((10#$DISK_KV))
+if [ "$DISK_KV" -gt 0 ]; then
+  [ "$HOST_CHATS" -gt 0 ] || {
+    echo "DISK_KV holds what the HOST_KV and HOST_CHATS pools let go: set both (qwen4/docs/long-contexts.md)" >&2; exit 2; }
+  export HQ_DISK_KV_DIR=${DISK_KV_DIR:-/disk-kv} HQ_DISK_KV_GB=$DISK_KV
+  mkdir -p "$HQ_DISK_KV_DIR"
+fi
 # what the chats' pools pin at most, in whole GiB (PyTorch rounds each pinned tensor up to a power of two)
 chats_gib=0
 [ "$HOST_CHATS" -eq 0 ] || chats_gib=$(( (HOST_KV * 15 + HOST_CHATS * 19 + 99) / 100 ))
