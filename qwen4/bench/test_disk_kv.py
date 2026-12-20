@@ -6,7 +6,7 @@ evict goes to files, and a lookup that misses reads it back (vllm/v1/hisparse/hq
 never holds more than its cap and deletes the least recently used files first; a file of another size is a miss and
 is forgotten; the host pool writes an evicted block and a lookup brings the same bytes back with the hash published;
 an index pool brings back an evicted chunk through lookup; a GDN pool keeps on disk only the state a request ended
-on.
+on; a read back never evicts a block or a chunk that the same step already found (held until the step ends).
 """
 import os
 import shutil
@@ -109,6 +109,37 @@ class HostPool(Tier):
         self.assertEqual(disk.stats["restored"], 1)
         self.assertIsNone(pool.get_cached_block(BlockHash(b"\x09" * 32), [0]))
 
+    def test_a_read_back_does_not_evict_a_block_the_step_already_found(self):
+        # three usable blocks hold a chat; freed tail first as vLLM does, its third block goes first
+        pool = self.pool()
+        hashes = [BlockHash(bytes([i]) * 32) for i in (1, 2, 3, 4)]
+        chat = pool.get_new_blocks(3)
+        for value, (block, block_hash) in enumerate(zip(chat, hashes[:3], strict=True), start=1):
+            self.fill(block, value)
+            pool._insert_block_hash(make_block_hash_with_group_id(block_hash, 0), block, num_tokens=ROWS)
+        pool.free_blocks(reversed(chat))
+        # another chat's block pushes the third one out: on the disk now
+        hq_disk_kv.note_worker_step()
+        other = pool.get_new_blocks(1)[0]
+        self.fill(other, 4)
+        pool._insert_block_hash(make_block_hash_with_group_id(hashes[3], 0), other, num_tokens=ROWS)
+        pool.free_blocks([other])
+        self.assertIsNone(super(SharedEventQueueBlockPool, pool).get_cached_block(hashes[2], [0]))
+        hq_disk_kv.note_worker_step()
+        first, second = pool.get_cached_block(hashes[0], [0]), pool.get_cached_block(hashes[1], [0])
+        third = pool.get_cached_block(hashes[2], [0])
+        self.assertIsNotNone(third)
+        # the read took the other chat's block, not the two this step had found
+        for value, got in ((1, first), (2, second), (3, third)):
+            self.assertEqual(got[0].block_hash, make_block_hash_with_group_id(hashes[value - 1], 0))
+            self.assertTrue(all(bool((rows == value).all()) for rows in self.rows(got[0])))
+            self.assertEqual(got[0].ref_cnt, 1)
+        self.assertIsNone(super(SharedEventQueueBlockPool, pool).get_cached_block(hashes[3], [0]))
+        # the next step lets them go
+        hq_disk_kv.note_worker_step()
+        pool.get_num_free_blocks()
+        self.assertEqual([got[0].ref_cnt for got in (first, second, third)], [0, 0, 0])
+
     def test_without_the_directory_nothing_is_written(self):
         os.environ.pop("HQ_DISK_KV_DIR")
         pool = self.pool()
@@ -155,6 +186,26 @@ class GroupPools(Tier):
         self.assertTrue(chunk.is_ready)
         self.assertTrue(bool((self.tensor[chunk.chunk_id] == 11).all()))
         self.assertIs(manager.lookup(key(9, 0), back), LookupResult.MISS)
+
+    def test_a_read_back_does_not_evict_a_chunk_the_step_already_found(self):
+        manager = self.manager(0, "index", last_state_only=False)
+        a, b = ReqContext(req_id="a"), ReqContext(req_id="b")
+        self.store(manager, [key(1, 0)], a, value=11)
+        self.store(manager, [key(2, 0)], a, value=22)
+        self.store(manager, [key(3, 0)], b, value=33)  # evicts key 1: on the disk
+        back = ReqContext(req_id="c")
+        manager.on_new_request(back)
+        # key 2 is in memory and the oldest; key 1 comes back from the disk and must take key 3's slot
+        self.assertIs(manager.lookup(key(2, 0), back), LookupResult.HIT)
+        self.assertIs(manager.lookup(key(1, 0), back), LookupResult.HIT)
+        self.assertIsNotNone(manager._policy.get(key(2, 0)))
+        self.assertIsNone(manager._policy.get(key(3, 0)))
+        spec = manager.prepare_load([key(2, 0), key(1, 0)], back)
+        values = [int(self.tensor[c][0]) for c in spec.block_ids.tolist()]
+        self.assertEqual(values, [22, 11])
+        manager.on_step_end(StepEndContext(transfers=[CompletedTransfer(
+            keys=[key(2, 0), key(1, 0)], req_context=back, trigger=None, success=True)]))
+        self.assertEqual([manager._policy.get(k).ref_cnt for k in (key(2, 0), key(1, 0))], [0, 0])
 
     def test_a_gdn_pool_keeps_on_disk_only_the_state_a_request_ended_on(self):
         manager = self.manager(1, "gdn", last_state_only=True, chunks=3)
