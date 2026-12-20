@@ -170,9 +170,11 @@ The paths in `llama-swap.yaml` and the user in `llama-swap.service` assume the u
 `~/HyperQwen-externalized-vision`. The model loads on the first request (about 3 minutes) and stays loaded.
 
 The Activity page's requests are kept in `~/llama-swap/activity.sqlite` (`store` in `llama-swap.yaml`), across
-restarts and without llama-swap's in-memory limit of 1000. llama-swap never prunes that file: `activity-prune.timer`
-checks it every hour and deletes the oldest requests once they take more than 200 GB, down to 190 GB. A request
-takes a few hundred bytes, so the limit is far away.
+restarts and without llama-swap's in-memory limit of 1000. A request is one row of numbers (tokens, speeds, status;
+no prompt or answer), about 350 bytes. llama-swap never prunes that file: every hour `activity-prune.timer` moves
+the requests older than 30 days to `~/llama-swap/archive/activity-YYYY-MM.jsonl.zst` (one JSON line a request, zstd
+level 19), so the Activity page shows the last month, and deletes the oldest requests if the store still passes
+200 GB. An archived month reads back with `zstd -dc ~/llama-swap/archive/activity-2026-12.jsonl.zst`.
 
 What llama-swap shows: its Activity page and `/api/metrics/activity` have each request's input, output and cached
 tokens, prompt speed and tokens/s (the server puts usage and per-request timings in every response, streamed or
