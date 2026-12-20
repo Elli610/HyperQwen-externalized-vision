@@ -5,13 +5,14 @@ server. Everything it runs is in this folder or in this fork's `qwen4/`.
 
 | | |
 |---|---|
-| Host | Ryzen 9 9950X, 64 GB DDR5, RTX 3090 24 GB (the model) + RTX 3060 12 GB (the vision tower), Ubuntu 24.04 |
+| Host | Ryzen 9 9950X, 64 GB DDR5, RTX 3090 24 GB (the model) + RTX 3060 12 GB (the vision tower, an embedding model and a reranker), Ubuntu 24.04 |
 | Server | this fork's `qwen4` image (HyperQwen's series + `patches/vision-device.patch`), built from the checkout |
 | Front | llama-swap v249 on port 8082, model `Qwen4 35B-A3B 576K (RTX 3090, MTP)` |
 | Load it carries | 4 agents at 500k tokens + 6 sub-agents at 260k at once, every turn above 50 tok/s per agent (~100 median), first token ~20 s on a cached 500k context; screenshots read on the 3060 in ~1.3 s |
 
 Measured with the settings in `llama-swap.yaml`: [docs/serving.md](../../docs/serving.md#the-tower-on-a-second-card)
-(the tower on a second card) and [docs/long-contexts.md](../../docs/long-contexts.md).
+(the tower on a second card) and [docs/long-contexts.md](../../docs/long-contexts.md), with a 40 GiB pool
+(`HOST_KV=40`) and the 3090 at 300 W; the file now gives the pool 44 GiB and the card 270 W.
 
 | file | goes to |
 |---|---|
@@ -19,6 +20,7 @@ Measured with the settings in `llama-swap.yaml`: [docs/serving.md](../../docs/se
 | `llama-swap.service`, `nvidia-power-limit.service` | `/etc/systemd/system/` |
 | `opencode/AGENTS.md`, `opencode/opencode.json` | `~/.config/opencode/` on the machine that runs opencode |
 | `check.py`, `check-screenshot.png` | run from here |
+| `retrieval/` | the embedding and reranker image and models (step 4), run from here |
 
 ## 0. Before wiping the old system
 
@@ -92,7 +94,41 @@ docker compose run --rm qwen4 venv/bin/python qwen4/scripts/add_vision.py /model
 `prepare` finds the checkpoint and returns at once, and `add_vision.py` is not needed: it stops on the `-vision`
 directory that exists.
 
-## 5. The 3090 at 300 W
+### The embedding model and the reranker (RTX 3060)
+
+Qwen3-Embedding-4B and Qwen3-Reranker-4B, both Q6_K, served by llama.cpp's `llama-server` next to the vision
+tower (`retrieval/`):
+
+```bash
+cd ~/HyperQwen-externalized-vision/qwen4/hosts/ai-station/retrieval
+docker build --target server  -t llama-cpp-retrieval:local   .     # llama.cpp v1.1.1, by commit; 6.5 min
+docker build --target convert -t llama-cpp-retrieval:convert .
+./prepare.sh
+```
+
+`prepare.sh` downloads Qwen's own `Qwen3-Embedding-4B-Q6_K.gguf` and `Qwen/Qwen3-Reranker-4B` at pinned commits,
+every file checked against the Hub's hash (11.3 GB, ~4 min), converts the reranker with the image's llama.cpp
+(rank pooling and the `yes`/`no` labels, checked in the file's metadata) and quantizes it (~6 min). The image's
+compile and the conversion run without a network. On a host already serving, `--build-arg JOBS=6` and
+`LIMITS="--cpus 4 --device-read-bps /dev/sda:80mb --device-write-bps /dev/sda:60mb"` keep them from slowing it:
+at full speed, writes to the SATA SSD Qwen4 reads its n-gram table from dropped it to ~10 tok/s for a minute.
+
+In `llama-swap.yaml` each runs in its own container on the 3060 (`CUDA_DEVICE_ORDER=PCI_BUS_ID`,
+`CUDA_VISIBLE_DEVICES=1`), reachable on 127.0.0.1 only, as an unprivileged user with a read-only file system, no
+capabilities and the models read-only; one persistent group keeps them and Qwen4 loaded together. Measured:
+
+| | |
+|---|---|
+| 3060 memory | 9.5 GB of 12 with all three loaded (tower 1.4, each llama-server 4.0), 9.8 GB at peak |
+| a screenshot (Qwen4) | 1.28 s with the retrieval models idle, 2.96 s while both run 4 requests at a time without pause |
+| the retrieval models then | 1.5 embeddings (of ~700 tokens) and 1.5 reranked documents a second, the 3060 99% busy |
+| an input | up to 1024 tokens: `-c 4096 -np 4` gives each of the 4 slots 1024 (a query with its document and the reranker's template, ~70 tokens, counts as one input) |
+
+Requests go to `/v1/embeddings` (model `qwen3-embedding-4b`) and `/v1/rerank` (model `qwen3-reranker-4b`) with
+`Content-Type: application/json`: llama-swap reads the model from a body of another type as a form, and finds
+none (curl's `-d` sends one unless `-H 'Content-Type: application/json'` is given).
+
+## 5. The 3090 at 270 W
 
 ```bash
 cd ~/HyperQwen-externalized-vision/qwen4/hosts/ai-station
@@ -102,7 +138,8 @@ sudo systemctl daemon-reload && sudo systemctl enable --now nvidia-power-limit
 nvidia-smi --query-gpu=index,name,power.limit --format=csv
 ```
 
-300 W costs nothing measurable against 350 W; 250 W costs 10-20% once the card is saturated.
+270 W is the cap HyperQwen's own figures are measured at ([docs/results.md](../../docs/results.md)). On this host
+300 W cost nothing measurable against 350 W, and 250 W cost 10-20% once the card was saturated.
 
 ## 6. llama-swap
 
@@ -133,9 +170,9 @@ not); vLLM's Prometheus metrics are at
 python3 ~/HyperQwen-externalized-vision/qwen4/hosts/ai-station/check.py
 ```
 
-It loads the model if needed, then checks text, usage and timings in a streamed answer, the prefix cache, the
-screenshot (read on the 3060), llama-swap's Activity data and vLLM's metrics; one line each, exit status 1 if one
-fails. `nvidia-smi` then shows the 3090 at about 23 GB and the 3060 at about 1.5 GB.
+It loads the models if needed, then checks text, usage and timings in a streamed answer, the prefix cache, the
+screenshot (read on the 3060), llama-swap's Activity data, vLLM's metrics, an embedding and a reranking; one line
+each, exit status 1 if one fails. `nvidia-smi` then shows the 3090 at about 23 GB and the 3060 at about 9.5 GB.
 
 ## 8. opencode
 

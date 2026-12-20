@@ -1,4 +1,4 @@
-# The RTX 3090 at 300 W from boot. The card is named by its UUID, which stays with the card when the board or its
+# The RTX 3090 at 270 W from boot. The card is named by its UUID, which stays with the card when the board or its
 # slot changes (a PCI bus ID does not): `nvidia-smi --query-gpu=index,name,uuid --format=csv` prints it.
 [Unit]
 Description=Set NVIDIA RTX 3090 power limit
@@ -7,7 +7,7 @@ Wants=nvidia-persistenced.service
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/nvidia-smi -i GPU-07e8bc77-2f76-f0ab-1566-a383770384f1 -pl 300
+ExecStart=/usr/bin/nvidia-smi -i GPU-07e8bc77-2f76-f0ab-1566-a383770384f1 -pl 270
 
 [Install]
 WantedBy=multi-user.target
