@@ -12,14 +12,15 @@ server. Everything it runs is in this folder or in this fork's `qwen4/`.
 
 Measured with the settings in `llama-swap.yaml`: [docs/serving.md](../../docs/serving.md#the-tower-on-a-second-card)
 (the tower on a second card) and [docs/long-contexts.md](../../docs/long-contexts.md), with a 40 GiB pool
-(`HOST_KV=40`) and the 3090 at 300 W; the file now gives the pool 44 GiB and the card 270 W.
+(`HOST_KV=40`) and the 3090 at 300 W; the file now gives the pool 42 GiB and the card 270 W. At
+44 GiB the server took 51.3 GiB of the host's 59.3 and left 1.5 GiB available, with 4 GiB pushed to swap.
 
 | file | goes to |
 |---|---|
 | `llama-swap.yaml` | `~/llama-swap.yaml` |
-| `llama-swap.service`, `nvidia-power-limit.service` | `/etc/systemd/system/` |
+| `llama-swap.service`, `nvidia-power-limit.service`, `activity-prune.service`, `activity-prune.timer` | `/etc/systemd/system/` |
 | `opencode/AGENTS.md`, `opencode/opencode.json` | `~/.config/opencode/` on the machine that runs opencode |
-| `check.py`, `check-screenshot.png` | run from here |
+| `check.py`, `check-screenshot.png`, `activity-prune.py` | run from here |
 | `retrieval/` | the embedding and reranker image and models (step 4), run from here |
 
 ## 0. Before wiping the old system
@@ -152,12 +153,18 @@ tar xzf llama-swap_249_linux_amd64.tar.gz llama-swap && sudo install -m 755 llam
 
 cd ~/HyperQwen-externalized-vision/qwen4/hosts/ai-station
 cp llama-swap.yaml ~/llama-swap.yaml
-sudo cp llama-swap.service /etc/systemd/system/
-sudo systemctl daemon-reload && sudo systemctl enable --now llama-swap
+mkdir -p ~/llama-swap
+sudo cp llama-swap.service activity-prune.service activity-prune.timer /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now llama-swap activity-prune.timer
 ```
 
 The paths in `llama-swap.yaml` and the user in `llama-swap.service` assume the user `elli` and the clone in
 `~/HyperQwen-externalized-vision`. The model loads on the first request (about 3 minutes) and stays loaded.
+
+The Activity page's requests are kept in `~/llama-swap/activity.sqlite` (`store` in `llama-swap.yaml`), across
+restarts and without llama-swap's in-memory limit of 1000. llama-swap never prunes that file: `activity-prune.timer`
+checks it every hour and deletes the oldest requests once they take more than 200 GB, down to 190 GB. A request
+takes a few hundred bytes, so the limit is far away.
 
 What llama-swap shows: its Activity page and `/api/metrics/activity` have each request's input, output and cached
 tokens, prompt speed and tokens/s (the server puts usage and per-request timings in every response, streamed or
