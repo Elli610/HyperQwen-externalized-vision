@@ -1,6 +1,7 @@
 # llama-swap on ai-station (qwen4/hosts/ai-station/README.md): Qwen4-35B-A3B on the RTX 3090, its vision tower on
 # the RTX 3060. 4 requests at once, up to 576k tokens each (4 coding agents at ~500k and 6 sub-agents at ~260k
-# measured), a 42 GiB host pool for their attention K/V (~4.0M tokens), 12 chats kept in host memory, the n-gram
+# measured), a 42 GiB host pool for their attention K/V (~4.0M tokens), 12 chats kept in host memory, up to 500 GB
+# of what those pools let go on the NVMe (DISK_KV, ~/HyperQwen-externalized-vision/disk-kv), the n-gram
 # table read from the disk, fp8 indexer, 2048-token prefill chunks. Usage (with cached tokens) and per-request
 # timings are in every response, so the Activity page shows token counts, cache hits and speeds.
 # Paths assume the fork is cloned to /home/elli/HyperQwen-externalized-vision; the image is built from it.
@@ -33,6 +34,7 @@ models:
       - "MML=589824"
       - "HOST_KV=42"
       - "HOST_CHATS=12"
+      - "DISK_KV=500"
       - "LOW_RAM=1"
       - "MODEL=/models/Qwen4-35B-A3B-HyperQwen-vision"
       - "VISION=1"

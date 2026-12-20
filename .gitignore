@@ -4,6 +4,7 @@
 __pycache__/
 api_key.txt
 models/
+disk-kv/
 profiles/
 qwen.log
 venv/

@@ -66,6 +66,9 @@ services:
       - HQ_MOE_MANAGED
       - HOST_KV
       - HOST_CHATS
+      - DISK_KV
+      - DISK_KV_DIR
+      - HQ_DISK_KV_STATS_S
       - LOW_RAM
       - HQ_HOST_ALLOC
       - HQ_GDN_STATE_INT8
@@ -84,6 +87,7 @@ services:
     volumes:
       - ${MODELS_DIR:-../models}:/models
       - qwen4-cache:/cache
+      - ${DISK_KV_HOST_DIR:-../disk-kv}:/disk-kv   # DISK_KV's files (serve.sh)
     ports:
       - "${BIND:-127.0.0.1}:${PORT:-8000}:${PORT:-8000}"
     deploy:

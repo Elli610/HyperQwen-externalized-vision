@@ -300,6 +300,11 @@ What the recipe sets, and why:
   next to the tier (`MultiConnector`, `PerGroupCPUOffloadingSpec`), with prefix caching on. Of twelve 40k-token
   chats that take turns, one that comes back has its first token after 0.34 s instead of 7.1 s
   ([Long contexts](long-contexts.md)).
+- `DISK_KV=<GB>` (off; with `HOST_CHATS`). What the `HOST_KV` and `HOST_CHATS` pools evict goes to files in
+  `DISK_KV_DIR` (`/disk-kv`; `docker-compose.yml` mounts `DISK_KV_HOST_DIR`, `../disk-kv`, there) and comes back
+  from them: a 142k-token chat pushed out of host memory answers after 1.0 s instead of 31, a 488k-token one
+  after 2.4 s instead of 143. At most that many GB, the least recently used files deleted first; emptied at start
+  (`disk-kv`, [Long contexts](long-contexts.md)).
 - `MOE_BACKEND=marlin`. `--moe-backend marlin` is what `auto` resolves to on SM86 and SM89 and what every number
   here was measured on. On SM120 `auto` picks FlashInfer's CUTLASS MoE and starts a JIT build of about 100 files
   on the first boot (RTX 5090 report).

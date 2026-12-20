@@ -9,6 +9,7 @@ server. Everything it runs is in this folder or in this fork's `qwen4/`.
 | Server | this fork's `qwen4` image (HyperQwen's series + `patches/vision-device.patch`), built from the checkout |
 | Front | llama-swap v249 on 127.0.0.1:8081 behind nginx on port 8082 (the UI from the home network only), model `Qwen4 35B-A3B 576K (Vision, MTP)` |
 | Load it carries | 4 agents at 500k tokens + 6 sub-agents at 260k at once, every turn above 50 tok/s per agent (~100 median), first token ~20 s on a cached 500k context; screenshots read on the 3060 in ~1.3 s |
+| Chats that left host memory | up to 500 GB of them on the NVMe (`DISK_KV=500`, `~/HyperQwen-externalized-vision/disk-kv`, emptied at every start): a 142k-token chat back in 1.0 s instead of 31, a 488k-token one in 2.4 s instead of 143 ([docs/long-contexts.md](../../docs/long-contexts.md)) |
 
 Measured with the settings in `llama-swap.yaml`: [docs/serving.md](../../docs/serving.md#the-tower-on-a-second-card)
 (the tower on a second card) and [docs/long-contexts.md](../../docs/long-contexts.md), with a 40 GiB pool
