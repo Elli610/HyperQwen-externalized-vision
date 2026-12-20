@@ -5,19 +5,22 @@ server. Everything it runs is in this folder or in this fork's `qwen4/`.
 
 | | |
 |---|---|
-| Host | Ryzen 9 9950X, 64 GB DDR5, RTX 3090 24 GB (the model) + RTX 3060 12 GB (the vision tower, an embedding model and a reranker), Ubuntu 24.04 |
+| Host | Ryzen 9 9950X, 64 GB DDR5, RTX 3090 24 GB (the model) + RTX 3060 12 GB (the vision tower, an embedding model and a reranker), Samsung 9100 PRO NVMe, Ubuntu 26.04, driver 620 |
 | Server | this fork's `qwen4` image (HyperQwen's series + `patches/vision-device.patch`), built from the checkout |
-| Front | llama-swap v249 on port 8082, model `Qwen4 35B-A3B 576K (Vision, MTP)` |
+| Front | llama-swap v249 on 127.0.0.1:8081 behind nginx on port 8082 (the UI from the home network only), model `Qwen4 35B-A3B 576K (Vision, MTP)` |
 | Load it carries | 4 agents at 500k tokens + 6 sub-agents at 260k at once, every turn above 50 tok/s per agent (~100 median), first token ~20 s on a cached 500k context; screenshots read on the 3060 in ~1.3 s |
 
 Measured with the settings in `llama-swap.yaml`: [docs/serving.md](../../docs/serving.md#the-tower-on-a-second-card)
 (the tower on a second card) and [docs/long-contexts.md](../../docs/long-contexts.md), with a 40 GiB pool
 (`HOST_KV=40`) and the 3090 at 300 W; the file now gives the pool 42 GiB and the card 270 W. At
 44 GiB the server took 51.3 GiB of the host's 59.3 and left 1.5 GiB available, with 4 GiB pushed to swap.
+The load was measured on Ubuntu 24.04 with driver 595 and the checkpoint on a SATA SSD; the host now runs Ubuntu
+26.04 with driver 620.73.04 on an NVMe SSD, checked with `check.py` (step 8) but not measured again.
 
 | file | goes to |
 |---|---|
 | `llama-swap.yaml` | `~/llama-swap.yaml` |
+| `nginx-llama-swap.conf` | `/etc/nginx/sites-available/llama-swap` |
 | `llama-swap.service`, `nvidia-power-limit.service`, `activity-prune.service`, `activity-prune.timer` | `/etc/systemd/system/` |
 | `opencode/AGENTS.md`, `opencode/opencode.json` | `~/.config/opencode/` on the machine that runs opencode |
 | `check.py`, `check-screenshot.png`, `activity-prune.py` | run from here |
@@ -41,9 +44,12 @@ readable by root only, and `-a` keeps the `-vision` directory's hard links when 
 ## 1. Driver
 
 ```bash
-sudo apt update && sudo apt install -y nvidia-driver-595-open && sudo reboot
-nvidia-smi        # both cards, driver 595.x
+sudo apt update && sudo apt install -y nvidia-driver-620-open && sudo reboot
+nvidia-smi        # both cards, driver 620.x
 ```
+
+Ubuntu 26.04 recommends 620-open (`ubuntu-drivers devices`) and still has 595-open, the driver the load was measured
+with.
 
 ## 2. Docker and the NVIDIA Container Toolkit
 
@@ -66,7 +72,8 @@ sudo nvidia-ctk runtime configure --runtime=docker && sudo systemctl restart doc
 docker run --rm --gpus all nvidia/cuda:13.0.3-base-ubuntu24.04 nvidia-smi     # both cards
 ```
 
-Measured with Docker CE 29.10, compose 5.8 and the toolkit 1.20.2.
+Installed on Ubuntu 26.04 (Docker's repository has `resolute`): Docker CE 29.10.2, compose 5.8.1 and the toolkit
+1.20.3.
 
 ## 3. The fork and its image
 
@@ -113,6 +120,7 @@ every file checked against the Hub's hash (11.3 GB, ~4 min), converts the rerank
 compile and the conversion run without a network. On a host already serving, `--build-arg JOBS=6` and
 `LIMITS="--cpus 4 --device-read-bps /dev/sda:80mb --device-write-bps /dev/sda:60mb"` keep them from slowing it:
 at full speed, writes to the SATA SSD Qwen4 reads its n-gram table from dropped it to ~10 tok/s for a minute.
+The NVMe that replaced it is `/dev/nvme0n1`.
 
 In `llama-swap.yaml` each runs in its own container on the 3060 (`CUDA_DEVICE_ORDER=PCI_BUS_ID`,
 `CUDA_VISIBLE_DEVICES=1`), reachable on 127.0.0.1 only, as an unprivileged user with a read-only file system, no
@@ -169,9 +177,59 @@ takes a few hundred bytes, so the limit is far away.
 What llama-swap shows: its Activity page and `/api/metrics/activity` have each request's input, output and cached
 tokens, prompt speed and tokens/s (the server puts usage and per-request timings in every response, streamed or
 not); vLLM's Prometheus metrics are at
-`http://<host>:8082/upstream/Qwen4%2035B-A3B%20576K%20(Vision,%20MTP)/metrics`.
+`http://<host>:8082/upstream/Qwen4%2035B-A3B%20576K%20(Vision,%20MTP)/metrics`. llama-swap listens on
+127.0.0.1:8081 only (`llama-swap.service`): port 8082 is nginx's (step 7).
 
-## 7. Check
+## 7. nginx, WireGuard and the firewall
+
+nginx serves llama-swap on port 8082 (`nginx-llama-swap.conf`). The model API (`/v1/`) answers whoever the firewall
+lets in; the rest (`/ui`, `/api/`, `/upstream/`, `/logs`) answers the home network (192.168.1.0/24), 10.0.1.1 (one
+WireGuard peer) and the host itself, and gives everyone else a 403. ufw lets SSH in from the home network only, ports
+8082 (nginx) and 8080 (open-webui) from the home network and the tunnel, and the tunnel's UDP port from anywhere.
+
+```bash
+sudo apt install -y nginx ufw wireguard-tools
+cd ~/HyperQwen-externalized-vision/qwen4/hosts/ai-station
+sudo cp nginx-llama-swap.conf /etc/nginx/sites-available/llama-swap
+sudo ln -sf /etc/nginx/sites-available/llama-swap /etc/nginx/sites-enabled/llama-swap
+sudo rm -f /etc/nginx/sites-enabled/default
+sudo nginx -t && sudo systemctl reload nginx
+```
+
+The tunnel: step 0's `wg0.conf` (`Address = 10.255.255.1/24`, `ListenPort = 51821`, one `[Peer]` a client, the peers
+at 10.0.1.x). It holds the host's private key: root only.
+
+```bash
+sudo install -d -m 700 /etc/wireguard
+sudo install -m 600 wireguard-backup/wg0.conf /etc/wireguard/wg0.conf
+sudo systemctl enable --now wg-quick@wg0
+sudo wg show wg0
+```
+
+The tunnel reaches this host only: `wg0.conf` has no `PostUp` NAT, and ufw drops forwarded traffic. Peers outside the
+house need the router to forward UDP 51821 to the host.
+
+The firewall, from a machine on the home network (enabled from the tunnel or from outside, it cuts the SSH session):
+
+```bash
+sudo ufw default deny incoming
+sudo ufw default allow outgoing
+sudo ufw allow from 192.168.1.0/24 to any port 22 proto tcp comment "ssh: home network"
+sudo ufw allow from 192.168.1.0/24 to any port 8082 proto tcp comment "llama-swap: home network"
+sudo ufw allow in on wg0 to any port 8082 proto tcp comment "llama-swap: wireguard"
+sudo ufw allow from 192.168.1.0/24 to any port 8080 proto tcp comment "open-webui: home network"
+sudo ufw allow in on wg0 to any port 8080 proto tcp comment "open-webui: wireguard"
+sudo ufw allow 51821/udp comment "wireguard"
+sudo ufw --force enable
+sudo ufw status numbered
+```
+
+Docker's own iptables rules open nothing past ufw: vLLM (`BIND`, 127.0.0.1 by default) and the retrieval containers
+publish on 127.0.0.1 only, and open-webui runs on the host's network, where ufw's rules apply. The rules allow the
+home network over IPv4 only; nothing answers on the host's IPv6 address but the tunnel's port. Checked from an address
+outside the home network: `/v1/models` goes through, `/ui/` and `/api/metrics/activity` get a 403.
+
+## 8. Check
 
 ```bash
 python3 ~/HyperQwen-externalized-vision/qwen4/hosts/ai-station/check.py
@@ -181,7 +239,7 @@ It loads the models if needed, then checks text, usage and timings in a streamed
 screenshot (read on the 3060), llama-swap's Activity data, vLLM's metrics, an embedding and a reranking; one line
 each, exit status 1 if one fails. `nvidia-smi` then shows the 3090 at about 23 GB and the 3060 at about 9.5 GB.
 
-## 8. opencode
+## 9. opencode
 
 On the machine that runs opencode: `opencode/AGENTS.md` to `~/.config/opencode/AGENTS.md` (every session then
 checks its work: build, tests, type-check, format, lint), and the provider in `opencode/opencode.json` into
@@ -190,7 +248,7 @@ and `options`). Its `baseURL` is the host on the LAN; over the WireGuard tunnel 
 `http://10.255.255.1:8082/v1`. `limit.context` is the server's request limit (589,824 tokens). The `nothink` variant
 (`ai-station/Qwen4 35B-A3B 576K (Vision, MTP)#nothink`) answers without thinking, for compaction or titles.
 
-## 9. open-webui (optional)
+## 10. open-webui (optional)
 
 ```bash
 docker volume create open-webui
@@ -198,6 +256,9 @@ docker run --rm -v open-webui:/data -v "$PWD":/backup ubuntu tar xzf /backup/ope
 docker run -d --name open-webui --network host --restart always -v open-webui:/app/backend/data \
   -e OPENAI_API_BASE_URLS=http://127.0.0.1:8082/v1 -e OPENAI_API_KEYS=dummy ghcr.io/open-webui/open-webui:main
 ```
+
+Port 8080, from the home network and the tunnel (step 7). Without step 0's copy it starts empty: the first account
+made is the admin.
 
 ## Updating
 
