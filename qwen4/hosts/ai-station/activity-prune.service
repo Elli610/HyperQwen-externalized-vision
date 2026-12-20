@@ -1,9 +1,10 @@
-# llama-swap's activity store (store.path in llama-swap.yaml) under 200 GB: activity-prune.py, every hour by
+# llama-swap's activity store (store.path in llama-swap.yaml): requests older than 30 days to
+# ~/llama-swap/archive/activity-YYYY-MM.jsonl.zst, and the store under 200 GB: activity-prune.py, every hour by
 # activity-prune.timer. Paths assume the user elli and the clone in ~/HyperQwen-externalized-vision.
 [Unit]
-Description=Keep llama-swap's activity store under 200 GB
+Description=Archive llama-swap's requests older than 30 days and keep its store under 200 GB
 
 [Service]
 Type=oneshot
 User=elli
-ExecStart=/usr/bin/python3 /home/elli/HyperQwen-externalized-vision/qwen4/hosts/ai-station/activity-prune.py /home/elli/llama-swap/activity.sqlite --limit 200e9
+ExecStart=/usr/bin/python3 /home/elli/HyperQwen-externalized-vision/qwen4/hosts/ai-station/activity-prune.py /home/elli/llama-swap/activity.sqlite --archive-days 30 --limit 200e9
