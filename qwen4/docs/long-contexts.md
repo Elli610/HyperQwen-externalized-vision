@@ -170,6 +170,46 @@ the answers behind 90k tokens are the same to the last bit of every log-probabil
 speed. The issue's reporter ran the change under WSL2 on a 3090 at 250 W: 336k tokens in `MODE=conc HOST_KV=4`
 (first token after 77 s, 120 tok/s) and 509k in `MODE=mtp HOST_KV=6` with prefix caching (169 s, 170 tok/s).
 
+**Chats on the disk: `DISK_KV`.** A chat that newer ones push out of the `HOST_KV` pool or out of the
+`HOST_CHATS` pools is read again from its first token when it comes back. `DISK_KV=<GB>` next to them puts what the
+pools evict on a disk first, and a chat that comes back is read from the files (`disk-kv`):
+
+    HOST_KV=42 HOST_CHATS=12 DISK_KV=500 MODE=mtp MODEL=<checkpoint> bash qwen4/serve.sh
+
+The host pool writes a block when it evicts it and, when a prefix lookup misses, reads the file back into a free
+block and publishes its hash again; the `HOST_CHATS` pools do the same with the index, and with the GDN state a
+request ended on (one state every 1,472 tokens would take 32 KB a token, three times the K/V). The files take at
+most `DISK_KV` GB, 88% for the K/V, 6% for the index and 6% for the GDN states, room made before a file is written
+by deleting the least recently used ones. The directory (`DISK_KV_DIR`, `/disk-kv`, where `docker-compose.yml`
+mounts `DISK_KV_HOST_DIR`, `../disk-kv`) is emptied at start: nothing survives a restart. Its counters are in
+`stats.json` there. A read back takes a free slot and may evict, so a lookup's hits are held until the step ends:
+otherwise a chat half in memory and half on the disk evicted its own first chunks while the later ones were read
+back.
+
+Ten chats of 21k to 142k tokens (889k in all) read once, then each asked again, oldest first, on the 3090 with a
+pool too small for them (`HOST_KV=4 HOST_CHATS=2`: 4 GiB of K/V, the index of 839k tokens, 4 GDN states a group),
+against a server that holds them all (`HOST_KV=12 HOST_CHATS=12`), the checkpoint on a Samsung 9100 PRO
+(2026-12-20, wall time of the request):
+
+| chat | tokens | from the cache | back from the disk (blocks: K/V, index, GDN) | all in memory | first read |
+|---|---|---|---|---|---|
+| 0 | 20,909 | 98.6% | 0.39 s (14, 7, 31) | 0.30 s | 4.17 s |
+| 1 | 142,242 | 99.3% | 0.98 s (96, 48, 31) | 0.58 s | 30.58 s |
+| 2 | 61,102 | 96.4% | 0.95 s (40, 20, 31) | 0.76 s | 12.21 s |
+| 3 | 130,265 | 99.4% | 0.87 s (88, 44, 31) | 0.52 s | 27.91 s |
+| 4 | 42,680 | 96.6% | 0.62 s (28, 14, 31) | 0.52 s | 8.43 s |
+| 5 | 116,821 | 98.3% | 1.01 s (78, 39, 31) | 0.87 s | 25.16 s |
+| 6 | 93,603 | 97.5% | 1.00 s (62, 31, 31) | 0.88 s | 19.67 s |
+| 7 | 140,972 | 98.2% | 1.23 s (94, 47, 31) | 1.07 s | 31.40 s |
+| 8 | 29,960 | 98.3% | 0.37 s (20, 10, 31) | 0.32 s | 5.98 s |
+| 9 | 110,275 | 98.8% | 0.77 s (74, 37, 31) | 0.62 s | 23.74 s |
+
+The answers from the disk were the same, token for token, as the answers of the server that held everything in
+memory, chat by chat. A K/V block is 16.6 MB (11 layers of 1,472 rows of 1,024 bytes), an index chunk 1 MB, a GDN
+state 31 files of 1.4 MB, one for each GDN group; the 596 K/V blocks were written in 2.5 s and 594 read back in
+0.85 s. A 488k-token chat pushed out of `HOST_KV=8` by four of 145k came back in 2.4 s (204 K/V blocks, 75 index
+chunks and 31 GDN files from the disk) instead of the 143 s of its first read, with the same answer.
+
 The tier is vLLM's HiSparse (`HiSparseConnector`), which the pinned vLLM carries. PR #512 made it start and hold
 1M tokens on a 24 GB SM86 card (`hisparse-sm86`): the KV planner keeps HiSparse's own groups, and the stock
 prefill staging, which copies every page of a request to the card for every layer of every chunk, gathers in
