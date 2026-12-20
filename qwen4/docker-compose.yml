@@ -68,6 +68,7 @@ services:
       - HOST_CHATS
       - DISK_KV
       - DISK_KV_DIR
+      - HQ_DISK_KV_STATS_S
       - LOW_RAM
       - HQ_HOST_ALLOC
       - HQ_GDN_STATE_INT8

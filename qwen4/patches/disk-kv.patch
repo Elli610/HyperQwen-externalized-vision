@@ -115,10 +115,10 @@ index cbb620d..91d35cf 100644
 +        return blocks
 diff --git a/v1/hisparse/hq_disk_kv.py b/v1/hisparse/hq_disk_kv.py
 new file mode 100644
-index 0000000..379c30f
+index 0000000..1e7293f
 --- /dev/null
 +++ b/v1/hisparse/hq_disk_kv.py
-@@ -0,0 +1,309 @@
+@@ -0,0 +1,311 @@
 +# SPDX-License-Identifier: Apache-2.0
 +"""HyperQwen (disk-kv): a disk tier behind HOST_KV and HOST_CHATS.
 +
@@ -355,11 +355,13 @@ index 0000000..379c30f
 +
 +
 +def _write_stats() -> None:
-+    """The counters in HQ_DISK_KV_DIR/stats.json, at most once a second."""
++    """The counters in HQ_DISK_KV_DIR/stats.json, at most every
++    HQ_DISK_KV_STATS_S seconds (1)."""
 +    global _last_stats
 +    now = time.monotonic()
 +    root = os.environ.get("HQ_DISK_KV_DIR")
-+    if not root or now - _last_stats < 1.0:
++    every = float(os.environ.get("HQ_DISK_KV_STATS_S", "1"))
++    if not root or now - _last_stats < every:
 +        return
 +    _last_stats = now
 +    stats = {
