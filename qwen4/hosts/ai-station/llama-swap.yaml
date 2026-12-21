@@ -45,6 +45,9 @@ models:
       - "SERVE_ARGS=--attention-config.indexer_kv_dtype=fp8 --enable-prompt-tokens-details --max-num-batched-tokens 2048 --enable-force-include-usage --enable-per-request-metrics"
     proxy: http://127.0.0.1:8000
     checkEndpoint: /health
+    # llama-swap answers 429 past 10 requests at once by default; opencode's 14 sub-agents hit it (166 times on
+    # 2026-12-21). vLLM runs SEQS=4 at once and queues the rest itself.
+    concurrencyLimit: 64
     # the name vLLM serves (serve.sh --served-model-name); requests arrive with the name above
     useModelName: "qwen4"
 
